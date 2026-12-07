@@ -2311,6 +2311,24 @@ test("finished_reason handling preserves partial text without swallowing print_t
   });
   assert.equal(recoveredRun.settled?.stopReason, "stop");
   assert.equal(recoveredRun.events.at(-1)?.type, "done");
+
+  for (const error of [
+    "Individual quota reached. Resets in 2h.",
+    "RESOURCE_EXHAUSTED (code 429): Individual quota reached.",
+    "API error: UNAVAILABLE (code 503): No capacity available.",
+    "Context length exceeds model limit.",
+    "stream was interrupted: RESOURCE_EXHAUSTED (code 429)",
+    "stream was interrupted: SPEND_CAP_REACHED",
+    "stream was interrupted: PERMISSION_DENIED (code 403)",
+    "stream was interrupted: VALIDATION_REQUIRED",
+    "stream was interrupted: Verify your account to continue.",
+    "model request failed: backend rejected the request",
+  ]) {
+    const failedRun = await runScenario({ status: "ERROR", response: "Partial work", error });
+    assert.equal(failedRun.settled?.stopReason, "error", error);
+    assert.equal(failedRun.events.at(-1)?.type, "error", error);
+    assert.equal(failedRun.settled?.responseText, "Partial work");
+  }
 });
 
 test("readAgySubagentProgressLog numbers parallel tool calls and strips agy edit boilerplate in favor of clean diffs", async (t) => {
@@ -3956,10 +3974,13 @@ test("streamAntigravity ignores stale historical Individual quota reached errors
     }
     // Turn 2 (Gemini on same conversation): full valid answer, but agy stream-json
     // leaks Turn 1's historical ERROR_MESSAGE into result.error -> MUST succeed cleanly!
-    const response = "Healthy Gemini answer after switching off Claude.";
+    const response = turnNum === 3
+      ? "Partial current turn"
+      : "Healthy Gemini answer after switching off Claude.";
     const resActivity = {
       type: "result" as const,
       status: "ERROR" as const,
+      ...(turnNum === 3 ? { finishedReason: "error" as const } : {}),
       response,
       error: staleErr,
     };
@@ -4024,6 +4045,18 @@ test("streamAntigravity ignores stale historical Individual quota reached errors
         (c) => c.type === "text" && c.text.includes("Healthy Gemini answer after switching off Claude."),
       ),
     );
+    const res3 = await streamFn(geminiModel, {
+      messages: [
+        { role: "user", content: "turn 1 on claude", timestamp: 1 },
+        res1,
+        { role: "user", content: "turn 2 on gemini", timestamp: 2 },
+        res2,
+        { role: "user", content: "turn 3", timestamp: 3 },
+      ],
+    }).result();
+    assert.equal(res3.stopReason, "error");
+    assert.equal(res3.errorMessage, staleErr);
+    assert.ok(res3.content.some((part) => part.type === "text" && part.text === "Partial current turn"));
   } finally {
     await runtime.dispose();
   }
