@@ -30,6 +30,8 @@ import {
   readAcpMcpServersFromDirectory,
   selectAcpPermissionOutcome,
   type AcpChildProcess,
+  type AcpPromptResponse,
+  type AcpSessionNotification,
 } from "../lib/agy-acp-client.ts";
 import {
   AgyThoughtTracker,
@@ -83,11 +85,28 @@ interface MockRpcCall {
   params: Record<string, unknown>;
 }
 
+interface FakeAcpReply {
+  updates: AcpSessionNotification["update"][];
+  result: AcpPromptResponse;
+}
+
+function sendFakeAcpReply(
+  send: (payload: unknown) => void,
+  sessionId: string,
+  id: number,
+  reply: FakeAcpReply,
+): void {
+  for (const update of reply.updates) {
+    send({ jsonrpc: "2.0", method: "session/update", params: { sessionId, update } });
+  }
+  send({ jsonrpc: "2.0", id, result: reply.result });
+}
+
 function createFakeAcpSpawn(options?: {
   missingSessionId?: string;
   hangPromptUntilCancel?: boolean;
   requestPermissionOnPrompt?: boolean;
-  refusalOnPrompt?: { text: string; resetTime?: string };
+  replyOnPrompt?: (prompt: string) => FakeAcpReply;
 }) {
   let spawnCount = 0;
   let nextSessionSeq = 1;
@@ -373,34 +392,8 @@ function createFakeAcpSpawn(options?: {
             continue;
           }
 
-          if (options?.refusalOnPrompt) {
-            send({
-              jsonrpc: "2.0",
-              method: "session/update",
-              params: {
-                sessionId: sid,
-                update: {
-                  sessionUpdate: "agent_message_chunk",
-                  content: { type: "text", text: options.refusalOnPrompt.text },
-                },
-              },
-            });
-            send({
-              jsonrpc: "2.0",
-              id,
-              result: {
-                stopReason: "refusal",
-                _meta: {
-                  quota: {
-                    remaining: 0,
-                    limit: 50,
-                    ...(options.refusalOnPrompt.resetTime
-                      ? { reset_time: options.refusalOnPrompt.resetTime }
-                      : {}),
-                  },
-                },
-              },
-            });
+          if (options?.replyOnPrompt) {
+            sendFakeAcpReply(send, sid, id, options.replyOnPrompt(textPrompt));
             continue;
           }
 
@@ -1040,10 +1033,16 @@ test("Group B1..B5: MCP HTTP bridge injection, loopback NO_PROXY, refusal/quota 
     ]);
 
     const fake = createFakeAcpSpawn({
-      refusalOnPrompt: {
-        text: "Usage Limit Reached for Gemini 4 Argon",
-        resetTime: "2026-11-05T18:00:00Z",
-      },
+      replyOnPrompt: () => ({
+        updates: [{
+          sessionUpdate: "agent_message_chunk",
+          content: { type: "text", text: "Usage Limit Reached for Gemini 4 Argon" },
+        }],
+        result: {
+          stopReason: "refusal",
+          _meta: { quota: { remaining: 0, limit: 50, reset_time: "2026-11-05T18:00:00Z" } },
+        },
+      }),
     });
     const driver = new AgyAcpDriverSession();
     try {
@@ -3497,4 +3496,211 @@ test("acpUsageToAgyUsage reconciles ACP 1.5.0 and legacy counters and quota erro
     ),
     undefined,
   );
+});
+
+function acpTextUpdate(text: string, sessionUpdate = "agent_message_chunk"): AcpSessionNotification["update"] {
+  return { sessionUpdate, content: { type: "text", text } };
+}
+
+const terminalQuotaWarning = "Individual quota reached. Resets in 4h19m47s.";
+
+const terminalAcpScenarios: Array<{
+  name: string;
+  reply: FakeAcpReply;
+  status: "OK" | "ERROR";
+  error?: RegExp;
+  response: string;
+}> = [
+  {
+    name: "quota warning with normal end_turn",
+    reply: { updates: [acpTextUpdate(`\n⚠ ${terminalQuotaWarning}\n`)], result: { stopReason: "end_turn" } },
+    status: "ERROR", error: /^Antigravity quota exceeded:.*Resets in 4h19m47s/, response: "",
+  },
+  {
+    name: "verification warning",
+    reply: { updates: [acpTextUpdate("\n⚠ Verify your account to continue.\n")], result: { stopReason: "end_turn" } },
+    status: "ERROR", error: /Verify your account/, response: "",
+  },
+  {
+    name: "partial answer followed by terminal quota",
+    reply: { updates: [acpTextUpdate("Work is unfinished."), acpTextUpdate(`\n⚠ ${terminalQuotaWarning}\n`)], result: { stopReason: "end_turn" } },
+    status: "ERROR", error: /^Antigravity quota exceeded:/, response: "Work is unfinished.",
+  },
+  {
+    name: "thinking is not successful recovery",
+    reply: { updates: [acpTextUpdate(`\n⚠ ${terminalQuotaWarning}\n`), acpTextUpdate("Trying again", "agent_thought_chunk")], result: { stopReason: "end_turn" } },
+    status: "ERROR", error: /^Antigravity quota exceeded:/, response: "",
+  },
+  {
+    name: "whitespace is not successful recovery",
+    reply: { updates: [acpTextUpdate(`\n⚠ ${terminalQuotaWarning}\n`), acpTextUpdate(" \n")], result: { stopReason: "end_turn" } },
+    status: "ERROR", error: /^Antigravity quota exceeded:/, response: " \n",
+  },
+  {
+    name: "explicit transport error despite normal end_turn",
+    reply: { updates: [acpTextUpdate("Partial output")], result: { stopReason: "end_turn", error: { message: "UNAVAILABLE: backend disconnected" } } },
+    status: "ERROR", error: /UNAVAILABLE/, response: "Partial output",
+  },
+  {
+    name: "unexplained empty completion",
+    reply: { updates: [], result: { stopReason: "end_turn" } },
+    status: "ERROR", error: /empty response/, response: "",
+  },
+  {
+    name: "completed native tool without final prose",
+    reply: { updates: [{ sessionUpdate: "tool_call", toolCallId: "1", title: "read_file", status: "completed", rawInput: { path: "/tmp/example" }, rawOutput: "done" }], result: { stopReason: "end_turn" } },
+    status: "OK", response: "",
+  },
+  {
+    name: "retry recovered by actual answer",
+    reply: { updates: [acpTextUpdate("\n⚠ API error (attempt 1): UNAVAILABLE (code 503).\n"), acpTextUpdate("Recovered answer")], result: { stopReason: "end_turn" } },
+    status: "OK", response: "Recovered answer",
+  },
+  {
+    name: "failed tool does not erase terminal error",
+    reply: { updates: [acpTextUpdate(`\n⚠ ${terminalQuotaWarning}\n`), { sessionUpdate: "tool_call_update", toolCallId: "1", title: "read_file", status: "failed", rawOutput: "not executed" }], result: { stopReason: "end_turn" } },
+    status: "ERROR", error: /^Antigravity quota exceeded:/, response: "",
+  },
+  {
+    name: "late successful tool result does not erase terminal error",
+    reply: { updates: [
+      { sessionUpdate: "tool_call", toolCallId: "1", title: "read_file", status: "in_progress" },
+      acpTextUpdate(`\n⚠ ${terminalQuotaWarning}\n`),
+      { sessionUpdate: "tool_call_update", toolCallId: "1", status: "completed", rawOutput: "late result" },
+    ], result: { stopReason: "end_turn" } },
+    status: "ERROR", error: /^Antigravity quota exceeded:/, response: "",
+  },
+  {
+    name: "permission error returned directly",
+    reply: { updates: [], result: { stopReason: "end_turn", error: "PERMISSION_DENIED (code 403): Verify your account to continue." } },
+    status: "ERROR", error: /PERMISSION_DENIED.*Verify your account/, response: "",
+  },
+  {
+    name: "unexplained thinking-only completion with usage",
+    reply: { updates: [acpTextUpdate("Thinking", "agent_thought_chunk")], result: { stopReason: "end_turn", usage: { inputTokens: 100, outputTokens: 10, thoughtTokens: 10 } } },
+    status: "ERROR", error: /empty response/, response: "",
+  },
+  {
+    name: "quota metadata preserves reset time",
+    reply: { updates: [acpTextUpdate("\n⚠ RESOURCE_EXHAUSTED (code 429): Individual quota reached.\n")], result: { stopReason: "end_turn", _meta: { quota: { remaining: 0, reset_time: "2026-11-29T05:33:40Z" } } } },
+    status: "ERROR", error: /^Antigravity quota exceeded:.*resets 2026-11-29T05:33:40Z/, response: "",
+  },
+  {
+    name: "context overflow remains explicit",
+    reply: { updates: [acpTextUpdate("\n⚠ Context length exceeds model limit.\n")], result: { stopReason: "end_turn" } },
+    status: "ERROR", error: /Context length exceeds/, response: "",
+  },
+];
+
+for (const scenario of terminalAcpScenarios) {
+  test(`ACP terminal completion: ${scenario.name}`, async () => {
+    const fake = createFakeAcpSpawn({ replyOnPrompt: () => scenario.reply });
+    const driver = new AgyAcpDriverSession();
+    try {
+      const result = await driver.run({ prompt: "Test terminal completion", model: "gemini-4-argon", spawnOverride: fake.spawnOverride });
+      assert.equal(result.status, scenario.status);
+      assert.equal(result.response, scenario.response);
+      const terminal = result.activities.findLast((activity) => activity.type === "result");
+      assert.equal(terminal?.status, scenario.status);
+      if (scenario.error) {
+        assert.match(result.error ?? "", scenario.error);
+        assert.equal(result.finishedReason, "error");
+        assert.equal(terminal?.finishedReason, result.finishedReason);
+        assert.equal(terminal?.error, result.error);
+        if (/quota/.test(scenario.name)) {
+          assert.equal(isRetryableAssistantError({ stopReason: "error", errorMessage: result.error } as never), false);
+        }
+      } else {
+        assert.equal(result.error, undefined);
+      }
+      assert.equal(fake.rpcLog.filter((call) => call.method === "session/prompt").length, 1);
+    } finally {
+      await driver.close("shutdown");
+    }
+  });
+}
+
+test("ACP terminal completion: cancelled turn preserves interruption", async () => {
+  const fake = createFakeAcpSpawn({
+    replyOnPrompt: () => ({
+      updates: [acpTextUpdate("Interrupted answer")],
+      result: { stopReason: "cancelled" },
+    }),
+  });
+  const driver = new AgyAcpDriverSession();
+  try {
+    const result = await driver.run({
+      prompt: "Test cancellation",
+      model: "gemini-4-argon",
+      spawnOverride: fake.spawnOverride,
+    });
+    assert.equal(result.status, "ERROR");
+    assert.equal(result.finishedReason, "interrupted");
+    assert.equal(result.response, "Interrupted answer");
+    assert.match(result.error ?? "", /aborted/);
+    assert.equal(fake.rpcLog.filter((call) => call.method === "session/prompt").length, 1);
+  } finally {
+    await driver.close("shutdown");
+  }
+});
+
+test("ACP terminal completion: Pi emits one visible error with quota reset and preserves partial text", async () => {
+  const fake = createFakeAcpSpawn({
+    replyOnPrompt: () => ({
+      updates: [acpTextUpdate("Partial work"), acpTextUpdate(`\n⚠ ${terminalQuotaWarning}\n`)],
+      result: { stopReason: "end_turn" },
+    }),
+  });
+  const driver = new AgyAcpDriverSession();
+  const runtime = createAntigravityRuntime((request) => driver.run({ ...request, spawnOverride: fake.spawnOverride }));
+  const service = runtime.runSync(AntigravityRuntime);
+  const bridge = new AgyPiBridge("pi-terminal-error-test");
+  try {
+    const streamFn = streamAntigravity(runtime, service, new AgyReplayStore(), bridge);
+    const model = {
+      id: "gemini-4-argon", name: "Gemini", api: "antigravity-stream-json", provider: "antigravity",
+      baseUrl: "agy://local", reasoning: true, input: ["text"],
+      cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+      contextWindow: 1_000_000, maxTokens: 65_536,
+    } as Model<string>;
+    const events = [];
+    for await (const event of streamFn(model, {
+      messages: [{ role: "user", content: "Test terminal failure", timestamp: 1 }],
+    })) {
+      events.push(event);
+    }
+    const failures = events.filter((event) => event.type === "error");
+    assert.equal(failures.length, 1);
+    const failure = failures[0];
+    assert.ok(failure?.type === "error");
+    assert.equal(failure.error.stopReason, "error");
+    assert.match(failure.error.errorMessage ?? "", /^Antigravity quota exceeded:.*Resets in 4h19m47s/);
+    assert.ok(failure.error.content.some((part) => part.type === "text" && part.text === "Partial work"));
+    assert.equal(events.filter((event) => event.type === "done").length, 0);
+    assert.equal(fake.rpcLog.filter((call) => call.method === "session/prompt").length, 1);
+  } finally {
+    await runtime.dispose();
+    await driver.close("shutdown");
+    await bridge.close();
+  }
+});
+
+test("ACP terminal completion: prior-turn quota warning does not poison recovery", async () => {
+  const fake = createFakeAcpSpawn({
+    replyOnPrompt: (prompt) => prompt === "fail" ? terminalAcpScenarios[0].reply : {
+      updates: [acpTextUpdate("Healthy new turn")], result: { stopReason: "end_turn" },
+    },
+  });
+  const driver = new AgyAcpDriverSession();
+  try {
+    const first = await driver.run({ prompt: "fail", model: "gemini-4-argon", spawnOverride: fake.spawnOverride });
+    assert.equal(first.status, "ERROR");
+    const second = await driver.run({ prompt: "recover", model: "gemini-4-argon", conversationId: first.conversationId, spawnOverride: fake.spawnOverride });
+    assert.equal(second.status, "OK");
+    assert.equal(second.response, "Healthy new turn");
+    assert.equal(second.error, undefined);
+    assert.equal(fake.getSpawnCount(), 1);
+  } finally {
+    await driver.close("shutdown");
+  }
 });

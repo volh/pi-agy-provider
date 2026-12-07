@@ -19,10 +19,9 @@ import {
   acpUsageToAgyUsage,
   buildAcpAgyArgs,
   buildAcpChildEnvironment,
-  acpEmptyTurnApiFailure,
+  acpTurnFailure,
   detectAcpPlainTextQuotaExhaustion,
   extractAcpQuotaSnapshot,
-  formatAcpStopError,
   modelsFromAcpSessionState,
   normalizeAcpTurnUsageForStepCount,
   readAcpMcpServersFromDirectory,
@@ -1436,39 +1435,34 @@ async function awaitTurnExecution(
 
   const stopReason = promptResponse.stopReason || "end_turn";
   const finalText = normalizer.finalResponseText();
-  const emptyTurnFailure = acpEmptyTurnApiFailure(
-    stopReason,
-    finalText,
-    thoughtTracker.lastApiError,
-  );
-  const plainQuotaFailure = detectAcpPlainTextQuotaExhaustion(
-    stopReason,
-    finalText,
-    outcome.usage,
-    quota,
-  );
-  const turnFailure = emptyTurnFailure ?? plainQuotaFailure;
-  const isOk = stopReason === "end_turn" && !turnFailure;
-  const finishedReason: AgyFinishedReason | undefined = isOk
-    ? undefined
-    : stopReason === "cancelled"
-      ? "interrupted"
-      : "error";
   const rawErr =
     typeof promptResponse.error === "string"
       ? promptResponse.error
       : typeof promptResponse.error?.message === "string"
         ? promptResponse.error.message
         : undefined;
-
-  const fallbackErr = rawErr?.trim() ? rawErr : normalizer.lastWarningText();
+  const plainQuotaFailure = detectAcpPlainTextQuotaExhaustion(
+    stopReason,
+    finalText,
+    outcome.usage,
+    quota,
+  );
+  const turnFailure = acpTurnFailure({
+    stopReason,
+    text: finalText,
+    error: rawErr,
+    warning: normalizer.lastWarningText(),
+    lastApiError: thoughtTracker.lastApiError,
+    hasCompletedToolCall: normalizer.hasCompletedToolCall(),
+    quota,
+  }) ?? plainQuotaFailure;
+  const isOk = !turnFailure;
+  const finishedReason: AgyFinishedReason | undefined = isOk ? undefined : "error";
   outcome.finished = true;
   outcome.status = isOk ? "OK" : "ERROR";
   outcome.finishedReason = finishedReason;
   outcome.response = plainQuotaFailure ? "" : finalText;
-  outcome.error = isOk
-    ? undefined
-    : (turnFailure ?? formatAcpStopError(stopReason, fallbackErr, finalText, quota));
+  outcome.error = turnFailure;
 
   const resultActivity: AgyActivity = {
     type: "result",

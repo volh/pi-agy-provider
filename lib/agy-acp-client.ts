@@ -721,24 +721,44 @@ export function formatAcpStopError(
       ? `${msg} (resets ${quota.resetTime})`
       : msg;
 
-  const ensureNonRetryableRefusal = (msg: string): string =>
-    stopReason === "refusal" &&
+  const ensureNonRetryableQuota = (msg: string): string =>
     ACP_NON_RETRYABLE_QUOTA_RE.test(msg) &&
     !/quota exceeded/i.test(msg)
       ? `Antigravity quota exceeded: ${msg}`
       : msg;
 
   if (rawErr?.trim()) {
-    return ensureNonRetryableRefusal(appendReset(rawErr.trim()));
+    return ensureNonRetryableQuota(appendReset(rawErr.trim()));
   }
   const trimmedResponse = responseText.trim();
   if (stopReason === "refusal" && trimmedResponse) {
-    return ensureNonRetryableRefusal(appendReset(trimmedResponse.slice(0, 500)));
+    return ensureNonRetryableQuota(appendReset(trimmedResponse.slice(0, 500)));
   }
   if (stopReason === "refusal") {
     return appendReset("Antigravity refused the request or reached its usage quota limit.");
   }
   return appendReset(`agy turn ended early (${stopReason}).`);
+}
+
+export function acpTurnFailure(completion: {
+  stopReason: string;
+  text: string;
+  error?: string;
+  warning?: string;
+  lastApiError?: string;
+  hasCompletedToolCall: boolean;
+  quota?: AcpQuotaSnapshot;
+}): string | undefined {
+  const currentError = completion.error?.trim() || completion.warning?.trim();
+  if (currentError || completion.stopReason !== "end_turn") {
+    return formatAcpStopError(completion.stopReason, currentError, completion.text, completion.quota);
+  }
+  const apiFailure = acpEmptyTurnApiFailure(completion.stopReason, completion.text, completion.lastApiError);
+  if (apiFailure) return apiFailure;
+  if (!completion.text.trim() && !completion.hasCompletedToolCall) {
+    return "Antigravity returned an empty response without a completed tool call.";
+  }
+  return undefined;
 }
 
 export function decodeAcpSessionState(raw: unknown): AcpSessionState {
@@ -1145,7 +1165,6 @@ export class AcpTurnNormalizer {
         if (content?.type === "text" && typeof content.text === "string" && content.text) {
           const clean = content.text.replace(/[\uFFF9-\uFFFB]/g, "");
           if (clean) {
-            this.#lastStepWarning = undefined;
             if (this.#toolBatches > 0) this.#sawPostToolChunk = true;
             this.#inToolBatch = false;
             activities.push({
@@ -1187,7 +1206,7 @@ export class AcpTurnNormalizer {
             content.text,
           );
           if (delta) {
-            this.#lastStepWarning = undefined;
+            this.#recoverWarningWithText(delta);
             if (this.#toolBatches > 0) this.#sawPostToolChunk = true;
             this.#inToolBatch = false;
             this.#currentSegment += delta;
@@ -1202,7 +1221,6 @@ export class AcpTurnNormalizer {
       }
       case "tool_call":
       case "tool_call_update": {
-        this.#lastStepWarning = undefined;
         const toolCallId =
           typeof update.toolCallId === "string" && update.toolCallId
             ? update.toolCallId
@@ -1348,6 +1366,14 @@ export class AcpTurnNormalizer {
 
     this.#outcome.activities.push(...activities);
     return activities;
+  }
+
+  #recoverWarningWithText(delta: string): void {
+    if (delta.trim()) this.#lastStepWarning = undefined;
+  }
+
+  hasCompletedToolCall(): boolean {
+    return this.#outcome.activities.some((activity) => activity.type === "tool_done");
   }
 
   /** Estimated number of internal LLM calls in this turn (tool batches + final response). */

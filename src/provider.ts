@@ -1049,7 +1049,7 @@ const OVERFLOW_PATTERN = /context (length|window|size).*(exceed|limit)|exceeds.*
  * of printing a spurious red error notice in Pi.
  */
 const RECOVERED_INTERRUPTION_PATTERN =
-  /stream was interrupted|network issue connecting to the server|connection reset|unexpected EOF|model request failed|API error|UNAVAILABLE|No capacity available|RESOURCE_EXHAUSTED|rate limit|overloaded|attempt \d+ failed|code (?:429|500|502|503|504)/i;
+  /stream was interrupted|network issue connecting to the server|connection reset|unexpected EOF/i;
 
 /** Map an explicit pi thinking level to agy's `--effort` (low|medium|high|xhigh|max). */
 export function mapThinkingToEffort(level: ThinkingLevel | undefined): AgyEffort | undefined {
@@ -2543,7 +2543,7 @@ export function streamAntigravity(
               const recovered =
                 !earlyTermination &&
                 hasResponse &&
-                !/quota exceeded|Usage Limit Reached/i.test(activity.error ?? "") &&
+                !/quota|Usage Limit Reached|RESOURCE_EXHAUSTED|SPEND_CAP_REACHED|PERMISSION_DENIED|VALIDATION_REQUIRED|Verify your account/i.test(activity.error ?? "") &&
                 !OVERFLOW_PATTERN.test(activity.error ?? "") &&
                 RECOVERED_INTERRUPTION_PATTERN.test(activity.error ?? "");
 
@@ -2556,11 +2556,10 @@ export function streamAntigravity(
               // actually completed with a response.
               const trimmedError = activity.error?.trim() ?? "";
               const staleHistoricalError =
-                !earlyTermination &&
+                !activity.finishedReason &&
+                hasResponse &&
                 Boolean(trimmedError) &&
-                ((hasResponse && priorAssistantErrors.has(trimmedError)) ||
-                  (Boolean(activity.response?.trim()) &&
-                    /\bIndividual quota reached\b/i.test(trimmedError)));
+                priorAssistantErrors.has(trimmedError);
 
               if (activity.status === "ERROR" && !recovered && !staleHistoricalError) {
                 const message =
